@@ -10,6 +10,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -40,6 +41,12 @@ public class CollabServiceTest {
 
     @Mock
     private WhiteboardElementRepository whiteboardElementRepository;
+
+    @Mock
+    private UserAnalyticsRepository analyticsRepository;
+
+    @Mock
+    private PasswordEncoder passwordEncoder;
 
     @Mock
     private SimpMessagingTemplate messagingTemplate;
@@ -314,9 +321,129 @@ public class CollabServiceTest {
     }
 
     @Test
+    public void testCreatePrivateRoom_HashesPassword() {
+        String creatorUsername = "creator";
+        User creator = User.builder().id(UUID.randomUUID()).username(creatorUsername).build();
+        RoomRequest request = new RoomRequest("Secret Room", "Private interview", true, "plain-pass");
+
+        when(userRepository.findByUsername(creatorUsername)).thenReturn(Optional.of(creator));
+        when(passwordEncoder.encode("plain-pass")).thenReturn("$2a$hashed");
+        when(roomRepository.save(any(Room.class))).thenAnswer(invocation -> {
+            Room room = invocation.getArgument(0);
+            assertEquals("$2a$hashed", room.getPasswordHash());
+            assertTrue(room.isPrivate());
+            room.setId(UUID.randomUUID());
+            room.setCreatedAt(LocalDateTime.now());
+            return room;
+        });
+        when(participantRepository.save(any(RoomParticipant.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(documentRepository.save(any(Document.class))).thenAnswer(invocation -> {
+            Document doc = invocation.getArgument(0);
+            doc.setId(UUID.randomUUID());
+            return doc;
+        });
+
+        RoomResponse response = collabService.createRoom(request, creatorUsername);
+        assertTrue(response.isPrivate());
+        verify(passwordEncoder, times(1)).encode("plain-pass");
+    }
+
+    @Test
+    public void testJoinPrivateRoom_RejectsWrongPassword() {
+        String roomCode = "sec-room-xyz";
+        Room room = Room.builder()
+                .id(UUID.randomUUID())
+                .roomCode(roomCode)
+                .isPrivate(true)
+                .passwordHash("$2a$hashed")
+                .build();
+        User user = User.builder().id(UUID.randomUUID()).username("guest").build();
+
+        when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
+        when(userRepository.findByUsername("guest")).thenReturn(Optional.of(user));
+        when(participantRepository.findByRoomIdAndUserId(room.getId(), user.getId())).thenReturn(Optional.empty());
+        when(passwordEncoder.matches("wrong", "$2a$hashed")).thenReturn(false);
+
+        assertThrows(SecurityException.class, () -> collabService.joinRoom(roomCode, "guest", "wrong"));
+        verify(participantRepository, never()).save(any(RoomParticipant.class));
+    }
+
+    @Test
+    public void testJoinPrivateRoom_AcceptsValidPasswordAndTracksSession() {
+        String roomCode = "sec-room-xyz";
+        User creator = User.builder().id(UUID.randomUUID()).username("creator").build();
+        Room room = Room.builder()
+                .id(UUID.randomUUID())
+                .roomCode(roomCode)
+                .name("Secret Room")
+                .isPrivate(true)
+                .passwordHash("$2a$hashed")
+                .creator(creator)
+                .status("ACTIVE")
+                .build();
+        User user = User.builder().id(UUID.randomUUID()).username("guest").build();
+        UserAnalytics analytics = UserAnalytics.builder().id(UUID.randomUUID()).user(user).totalSessionsJoined(2).build();
+        Document doc = Document.builder().id(UUID.randomUUID()).room(room).language("python").content("").version(1L).build();
+
+        when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
+        when(userRepository.findByUsername("guest")).thenReturn(Optional.of(user));
+        when(participantRepository.findByRoomIdAndUserId(room.getId(), user.getId())).thenReturn(Optional.empty());
+        when(passwordEncoder.matches("correct", "$2a$hashed")).thenReturn(true);
+        when(analyticsRepository.findByUserId(user.getId())).thenReturn(Optional.of(analytics));
+        when(documentRepository.findByRoomId(room.getId())).thenReturn(Optional.of(doc));
+
+        RoomResponse response = collabService.joinRoom(roomCode, "guest", "correct");
+        assertEquals(roomCode, response.getRoomCode());
+        assertEquals(3, analytics.getTotalSessionsJoined());
+        verify(analyticsRepository, times(1)).save(analytics);
+    }
+
+    @Test
+    public void testSaveWhiteboardElement_RecordsPlaybackEvent() {
+        String roomCode = "abc-defg-hij";
+        User user = User.builder().id(UUID.randomUUID()).username("drawer").build();
+        Room room = Room.builder()
+                .id(UUID.randomUUID())
+                .roomCode(roomCode)
+                .createdAt(LocalDateTime.now().minusSeconds(10))
+                .build();
+
+        when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
+        when(whiteboardElementRepository.save(any(WhiteboardElement.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(userRepository.findByUsername("drawer")).thenReturn(Optional.of(user));
+
+        collabService.saveWhiteboardElement(roomCode, "elem-1", "free", "[{\"x\":1,\"y\":2}]", "#a855f7", 3, "drawer");
+
+        verify(playbackRepository, times(1)).save(any(SessionPlayback.class));
+    }
+
+    @Test
+    public void testClearWhiteboardElements_RecordsClearPlaybackEvent() {
+        String roomCode = "abc-defg-hij";
+        User user = User.builder().id(UUID.randomUUID()).username("drawer").build();
+        Room room = Room.builder()
+                .id(UUID.randomUUID())
+                .roomCode(roomCode)
+                .createdAt(LocalDateTime.now().minusSeconds(10))
+                .build();
+
+        when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
+        when(userRepository.findByUsername("drawer")).thenReturn(Optional.of(user));
+
+        collabService.clearWhiteboardElements(roomCode, "drawer");
+
+        verify(whiteboardElementRepository, times(1)).deleteByRoomId(room.getId());
+        verify(playbackRepository, times(1)).save(any(SessionPlayback.class));
+    }
+
+    @Test
     public void testHandleUserDisconnect_Success() {
         // Arrange
         String username = "disconnectuser";
+        User user = User.builder()
+                .id(UUID.randomUUID())
+                .username(username)
+                .build();
         Room room = Room.builder()
                 .id(UUID.randomUUID())
                 .roomCode("abc-defg-hij")
@@ -325,12 +452,23 @@ public class CollabServiceTest {
         RoomParticipant participant = RoomParticipant.builder()
                 .id(UUID.randomUUID())
                 .room(room)
+                .user(user)
+                .joinedAt(LocalDateTime.now().minusMinutes(5))
                 .status("ACTIVE")
+                .build();
+
+        UserAnalytics analytics = UserAnalytics.builder()
+                .id(UUID.randomUUID())
+                .user(user)
+                .activeDaysStreak(1)
+                .totalTimeSpentSeconds(100)
+                .lastActiveAt(LocalDateTime.now().minusDays(1))
                 .build();
 
         List<RoomParticipant> activeParticipants = Collections.singletonList(participant);
 
         when(participantRepository.findActiveByUsername(username)).thenReturn(activeParticipants);
+        when(analyticsRepository.findByUserId(user.getId())).thenReturn(Optional.of(analytics));
 
         // Act
         collabService.handleUserDisconnect(username);
@@ -338,7 +476,10 @@ public class CollabServiceTest {
         // Assert
         assertEquals("LEFT", participant.getStatus());
         assertNotNull(participant.getLeftAt());
+        assertTrue(analytics.getTotalTimeSpentSeconds() >= 390);
+        assertEquals(2, analytics.getActiveDaysStreak());
         verify(participantRepository, times(1)).save(participant);
+        verify(analyticsRepository, times(1)).save(analytics);
         verify(messagingTemplate, times(1)).convertAndSend(eq("/topic/room/abc-defg-hij/chat"), any(Map.class));
     }
 }

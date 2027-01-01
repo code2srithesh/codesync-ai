@@ -1,8 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Play, Pause, FastForward, RotateCcw, ArrowLeft, Terminal, Cpu, Clock, Loader2 } from 'lucide-react';
+import { Play, Pause, FastForward, RotateCcw, ArrowLeft, Terminal, Cpu, Clock, Loader2, Code, Paintbrush } from 'lucide-react';
 import Editor from '@monaco-editor/react';
 import api from '../services/api';
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface DrawPayload {
+  id?: string;
+  type?: string;
+  color?: string;
+  strokeWidth?: number;
+  points?: Point[];
+}
 
 interface PlaybackEvent {
   id: string;
@@ -12,7 +25,7 @@ interface PlaybackEvent {
     content?: string;
     language?: string;
     version?: number;
-  };
+  } & DrawPayload;
   timestampOffsetMs: number;
   recordedAt: string;
 }
@@ -22,8 +35,11 @@ const PlaybackRoom: React.FC = () => {
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [events, setEvents] = useState<PlaybackEvent[]>([]);
-  const [roomDetails, setRoomDetails] = useState({ name: 'Playback Session', creator: 'SeniorDev' });
+  const [roomDetails, setRoomDetails] = useState({ name: 'Playback Session', creator: 'Unknown' });
+  const [viewMode, setViewMode] = useState<'code' | 'whiteboard' | 'split'>('code');
+  const [hasDrawEvents, setHasDrawEvents] = useState<boolean>(false);
 
   // Playback States
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -33,28 +49,27 @@ const PlaybackRoom: React.FC = () => {
   const [activeCode, setActiveCode] = useState<string>('# No operations recorded yet.');
   const [activeLanguage, setActiveLanguage] = useState<string>('python');
   const [activeUser, setActiveUser] = useState<string>('System');
+  const [activeShapes, setActiveShapes] = useState<DrawPayload[]>([]);
 
   const editorRef = useRef<any>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const intervalRef = useRef<any>(null);
 
   // Fetch session history playbacks
   const loadPlaybackHistory = async () => {
     if (!roomCode) return;
     setLoading(true);
+    setLoadError('');
     try {
-      // Load room metadata
-      try {
-        const roomRes = await api.get(`/rooms/${roomCode}`);
-        setRoomDetails({ name: roomRes.data.name, creator: roomRes.data.creatorName });
-      } catch (e) {
-        // Fallback for mocks
-        setRoomDetails({ name: 'System Design Mock Replay', creator: 'SeniorDev' });
-      }
+      const [roomRes, res] = await Promise.all([
+        api.get(`/rooms/${roomCode}`),
+        api.get(`/rooms/${roomCode}/playback`),
+      ]);
+      setRoomDetails({ name: roomRes.data.name, creator: roomRes.data.creatorName });
 
-      const res = await api.get(`/rooms/${roomCode}/playback`);
-      const rawEvents = res.data;
+      const rawEvents = res.data ?? [];
 
-      // Parse payload and filter code edits
+      // Parse payload and keep code edits, whiteboard draws, and clears
       const parsedEvents: PlaybackEvent[] = rawEvents
         .map((evt: any) => {
           let parsedPayload = {};
@@ -68,58 +83,36 @@ const PlaybackRoom: React.FC = () => {
             payload: parsedPayload,
           };
         })
-        .filter((evt: PlaybackEvent) => evt.eventType === 'CODE_EDIT' || evt.eventType === 'DRAW');
+        .filter((evt: PlaybackEvent) =>
+          evt.eventType === 'CODE_EDIT' || evt.eventType === 'DRAW' || evt.eventType === 'CLEAR'
+        );
 
       setEvents(parsedEvents);
+      const anyDraw = parsedEvents.some(e => e.eventType === 'DRAW' || e.eventType === 'CLEAR');
+      setHasDrawEvents(anyDraw);
+      if (anyDraw) {
+        setViewMode('split');
+      }
 
       if (parsedEvents.length > 0) {
         const maxTime = Math.max(...parsedEvents.map(e => e.timestampOffsetMs));
         setMaxOffset(maxTime || 1000);
         
         // Setup initial workspace state
-        const firstCodeEvent = parsedEvents.find(e => e.payload.content !== undefined);
+        const firstCodeEvent = parsedEvents.find(e => e.eventType === 'CODE_EDIT' && e.payload.content !== undefined);
         if (firstCodeEvent) {
           setActiveCode(firstCodeEvent.payload.content || '');
           setActiveLanguage(firstCodeEvent.payload.language || 'python');
           setActiveUser(firstCodeEvent.user);
         }
+        setActiveShapes([]);
       } else {
         setMaxOffset(1000);
+        setActiveShapes([]);
       }
-    } catch (err) {
-      // Dev mock playbacks setup
-      setRoomDetails({ name: 'LeetCode Collab Audit Replay', creator: 'MockDev' });
-      const mockEvents: PlaybackEvent[] = [
-        {
-          id: '1',
-          user: 'MockDev',
-          eventType: 'CODE_EDIT',
-          timestampOffsetMs: 100,
-          recordedAt: new Date().toISOString(),
-          payload: { content: '# Initializing code\ndef solve():\n    pass', language: 'python' }
-        },
-        {
-          id: '2',
-          user: 'Candidate',
-          eventType: 'CODE_EDIT',
-          timestampOffsetMs: 3000,
-          recordedAt: new Date().toISOString(),
-          payload: { content: '# Initializing code\ndef solve():\n    return "solved!"', language: 'python' }
-        },
-        {
-          id: '3',
-          user: 'SeniorDev',
-          eventType: 'CODE_EDIT',
-          timestampOffsetMs: 6500,
-          recordedAt: new Date().toISOString(),
-          payload: { content: '# Initializing code\ndef solve():\n    # Optimized approach\n    print("Reviewing solution...")\n    return "solved!"', language: 'python' }
-        }
-      ];
-      setEvents(mockEvents);
-      setMaxOffset(8000);
-      setActiveCode(mockEvents[0].payload.content || '');
-      setActiveLanguage(mockEvents[0].payload.language || 'python');
-      setActiveUser(mockEvents[0].user);
+    } catch (err: any) {
+      setLoadError(err?.response?.data?.message || 'Could not load playback history for this room. Make sure the backend is running.');
+      setEvents([]);
     } finally {
       setLoading(false);
     }
@@ -135,16 +128,74 @@ const PlaybackRoom: React.FC = () => {
     if (events.length === 0) return;
     
     // Find the latest code edit event that happened at or before this timeOffset
-    const pastEvents = events.filter(e => e.timestampOffsetMs <= timeOffset && e.payload.content !== undefined);
+    const pastCodeEvents = events.filter(
+      e => e.timestampOffsetMs <= timeOffset && e.eventType === 'CODE_EDIT' && e.payload.content !== undefined
+    );
     
-    if (pastEvents.length > 0) {
-      // Get the latest one
-      const latest = pastEvents[pastEvents.length - 1];
+    if (pastCodeEvents.length > 0) {
+      const latest = pastCodeEvents[pastCodeEvents.length - 1];
       setActiveCode(latest.payload.content || '');
       setActiveLanguage(latest.payload.language || 'python');
       setActiveUser(latest.user);
     }
+
+    // Reconstruct whiteboard canvas state up to timeOffset
+    const shapes: DrawPayload[] = [];
+    for (const evt of events) {
+      if (evt.timestampOffsetMs > timeOffset) break;
+      if (evt.eventType === 'CLEAR') {
+        shapes.length = 0;
+      } else if (evt.eventType === 'DRAW') {
+        shapes.push(evt.payload);
+      }
+    }
+    setActiveShapes(shapes);
   };
+
+  // Render active whiteboard shapes onto the replay canvas
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    const width = canvas.parentElement?.clientWidth || 600;
+    const height = canvas.parentElement?.clientHeight || 400;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+
+    for (const elem of activeShapes) {
+      const pts = Array.isArray(elem.points) ? elem.points : [];
+      if (pts.length < 2) continue;
+      context.strokeStyle = elem.color || '#a855f7';
+      context.lineWidth = elem.strokeWidth || 3;
+      context.beginPath();
+
+      if (elem.type === 'rect') {
+        const start = pts[0];
+        const end = pts[pts.length - 1];
+        context.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y);
+      } else if (elem.type === 'circle') {
+        const start = pts[0];
+        const end = pts[pts.length - 1];
+        const radius = Math.sqrt(Math.pow(end.x - start.x, 2) + Math.pow(end.y - start.y, 2));
+        context.arc(start.x, start.y, radius, 0, 2 * Math.PI);
+        context.stroke();
+      } else {
+        context.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          context.lineTo(pts[i].x, pts[i].y);
+        }
+        context.stroke();
+      }
+    }
+  }, [activeShapes, viewMode]);
 
   const startLoop = () => {
     if (intervalRef.current) return;
@@ -239,6 +290,33 @@ const PlaybackRoom: React.FC = () => {
     );
   }
 
+  if (loadError) {
+    return (
+      <div className="flex-1 flex items-center justify-center h-screen bg-dark-900 p-6">
+        <div className="w-full max-w-md p-8 glass-card border border-red-500/20 space-y-4 text-center">
+          <h3 className="text-xl font-mono font-black text-white">Playback Unavailable</h3>
+          <p className="text-sm text-zinc-400 font-sans">{loadError}</p>
+          <div className="flex gap-3 justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard')}
+              className="px-5 py-2.5 rounded-xl border border-white/10 text-zinc-300 hover:text-white text-sm"
+            >
+              Back to Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={loadPlaybackHistory}
+              className="bg-brand-purple hover:bg-brand-purple/90 text-white font-bold px-5 py-2.5 rounded-xl text-sm"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex-1 flex flex-col h-screen overflow-hidden bg-dark-900 relative">
       {/* Background neon blurs */}
@@ -265,6 +343,28 @@ const PlaybackRoom: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-3">
+          {hasDrawEvents && (
+            <div className="flex bg-white/5 p-1 rounded-xl border border-white/5 text-xs font-mono">
+              <button
+                onClick={() => setViewMode('code')}
+                className={`px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all ${viewMode === 'code' ? 'bg-brand-purple text-white' : 'text-zinc-400 hover:text-white'}`}
+              >
+                <Code className="w-3.5 h-3.5" /> Code
+              </button>
+              <button
+                onClick={() => setViewMode('split')}
+                className={`px-2.5 py-1 rounded-lg transition-all ${viewMode === 'split' ? 'bg-brand-purple text-white' : 'text-zinc-400 hover:text-white'}`}
+              >
+                Split
+              </button>
+              <button
+                onClick={() => setViewMode('whiteboard')}
+                className={`px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all ${viewMode === 'whiteboard' ? 'bg-brand-purple text-white' : 'text-zinc-400 hover:text-white'}`}
+              >
+                <Paintbrush className="w-3.5 h-3.5" /> Board
+              </button>
+            </div>
+          )}
           <div className="flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-white/5 border border-white/5 text-xs font-mono">
             <Clock className="w-3.5 h-3.5 text-brand-purple" />
             <span className="text-zinc-300 font-bold">{formatDuration(currentOffset)}</span>
@@ -276,25 +376,37 @@ const PlaybackRoom: React.FC = () => {
 
       {/* Replay workspace body */}
       <div className="flex-1 flex overflow-hidden">
-        {/* Left editor container */}
+        {/* Left editor & whiteboard replay container */}
         <div className="flex-1 flex flex-col overflow-hidden relative">
-          <div className="flex-1 relative min-h-0 bg-dark-900 border-r border-white/5">
-            <Editor
-              height="100%"
-              language={activeLanguage}
-              theme="vs-dark"
-              value={activeCode}
-              onMount={(editor) => { editorRef.current = editor; }}
-              options={{
-                fontSize: 14,
-                readOnly: true,
-                minimap: { enabled: false },
-                scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
-                lineNumbersMinChars: 3,
-                padding: { top: 12 },
-                fontFamily: "Outfit, Fira Code, Courier New"
-              }}
-            />
+          <div className="flex-1 flex relative min-h-0 bg-dark-900">
+            {(viewMode === 'code' || viewMode === 'split') && (
+              <div className="flex-1 relative min-h-0 border-r border-white/5">
+                <Editor
+                  height="100%"
+                  language={activeLanguage}
+                  theme="vs-dark"
+                  value={activeCode}
+                  onMount={(editor) => { editorRef.current = editor; }}
+                  options={{
+                    fontSize: 14,
+                    readOnly: true,
+                    minimap: { enabled: false },
+                    scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
+                    lineNumbersMinChars: 3,
+                    padding: { top: 12 },
+                    fontFamily: "Outfit, Fira Code, Courier New"
+                  }}
+                />
+              </div>
+            )}
+            {(viewMode === 'whiteboard' || viewMode === 'split') && (
+              <div className="flex-1 relative min-h-0 bg-dark-900 overflow-hidden">
+                <div className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[10px] font-mono text-zinc-400">
+                  Whiteboard Replay ({activeShapes.length} shapes)
+                </div>
+                <canvas ref={canvasRef} className="absolute inset-0 w-full h-full" />
+              </div>
+            )}
           </div>
 
           {/* Timeline media controllers footer */}

@@ -13,32 +13,53 @@ interface AICopilotProps {
 // SYNTAX HIGHLIGHTER UTILITY
 // ---------------------------------------------------------------------------
 const highlightSyntax = (code: string, _language: string) => {
-  // Escaping HTML characters to prevent XSS and malformed tags
-  const escaped = code
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  // Single-pass tokenizer so keywords inside inserted tags/comments/strings never collide
+  const tokenRegex = /(\/\/.*|#.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:def|class|return|import|from|const|let|var|function|public|private|protected|void|static|new|if|else|for|while|try|catch|throw|export|default|interface|type|async|await|package)\b|\b(?:print|console|log|System|out|println|cout|cin|String|int|double|float|boolean|bool|char|Map|List|Set|HashMap|ArrayList)\b)/g;
+  const keywordSet = new Set([
+    'def', 'class', 'return', 'import', 'from', 'const', 'let', 'var', 'function',
+    'public', 'private', 'protected', 'void', 'static', 'new', 'if', 'else', 'for',
+    'while', 'try', 'catch', 'throw', 'export', 'default', 'interface', 'type',
+    'async', 'await', 'package'
+  ]);
+  const builtinSet = new Set([
+    'print', 'console', 'log', 'System', 'out', 'println', 'cout', 'cin',
+    'String', 'int', 'double', 'float', 'boolean', 'bool', 'char', 'Map',
+    'List', 'Set', 'HashMap', 'ArrayList'
+  ]);
 
-  const lines = escaped.split('\n');
-  return lines.map((line, idx) => {
-    let coloredLine = line;
+  return code.split('\n').map((line, lineIdx) => {
+    const nodes: React.ReactNode[] = [];
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    tokenRegex.lastIndex = 0;
 
-    // Highlight strings
-    coloredLine = coloredLine.replace(/(["'`])(.*?)\1/g, '<span class="text-brand-emerald">$1$2$1</span>');
+    while ((match = tokenRegex.exec(line)) !== null) {
+      if (match.index > lastIndex) {
+        nodes.push(line.slice(lastIndex, match.index));
+      }
+      const token = match[0];
+      if (token.startsWith('//') || token.startsWith('#')) {
+        nodes.push(<span key={match.index} className="text-zinc-500 italic">{token}</span>);
+      } else if (token.startsWith('"') || token.startsWith("'") || token.startsWith('`')) {
+        nodes.push(<span key={match.index} className="text-brand-emerald">{token}</span>);
+      } else if (keywordSet.has(token)) {
+        nodes.push(<span key={match.index} className="text-brand-purple font-semibold">{token}</span>);
+      } else if (builtinSet.has(token)) {
+        nodes.push(<span key={match.index} className="text-brand-blue font-bold">{token}</span>);
+      } else {
+        nodes.push(token);
+      }
+      lastIndex = match.index + token.length;
+    }
 
-    // Highlight comments
-    coloredLine = coloredLine.replace(/(\/\/.*|#.*)/g, '<span class="text-zinc-500 italic">$1</span>');
-
-    // Highlight keywords
-    const keywordRegex = /\b(def|class|return|import|from|const|let|var|function|public|private|protected|void|static|new|if|else|for|while|try|catch|throw|export|default|interface|type|async|await|package)\b/g;
-    coloredLine = coloredLine.replace(keywordRegex, '<span class="text-brand-purple font-semibold">$1</span>');
-
-    // Highlight types & common library utilities
-    const builtinRegex = /\b(print|console|log|System|out|println|cout|cin|String|int|double|float|boolean|bool|char|Map|List|Set|HashMap|ArrayList)\b/g;
-    coloredLine = coloredLine.replace(builtinRegex, '<span class="text-brand-blue font-bold">$1</span>');
+    if (lastIndex < line.length) {
+      nodes.push(line.slice(lastIndex));
+    }
 
     return (
-      <div key={idx} className="min-h-[1.2rem] font-mono leading-relaxed select-text" dangerouslySetInnerHTML={{ __html: coloredLine }} />
+      <div key={lineIdx} className="min-h-[1.2rem] font-mono leading-relaxed select-text">
+        {nodes.length > 0 ? nodes : '\u00A0'}
+      </div>
     );
   });
 };

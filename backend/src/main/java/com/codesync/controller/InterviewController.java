@@ -76,8 +76,9 @@ public class InterviewController {
         }
 
         // Apply completed evaluation parameters
+        Integer parsedScore = aiService.extractScore(scorecard);
         interview.setCandidateFeedback(scorecard);
-        interview.setEvaluationScore(8); // Standard evaluation score
+        interview.setEvaluationScore(parsedScore);
         interview.setStatus("COMPLETED");
         interview.setEndedAt(LocalDateTime.now());
         if (interview.getStartedAt() == null) {

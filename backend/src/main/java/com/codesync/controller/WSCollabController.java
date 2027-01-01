@@ -127,10 +127,10 @@ public class WSCollabController {
                 } catch (Exception e) {
                     // Fail-safe serializations fallback
                 }
-                collabService.saveWhiteboardElement(roomCode, id, type, pointsJson, color, strokeWidth);
+                collabService.saveWhiteboardElement(roomCode, id, type, pointsJson, color, strokeWidth, username);
             }
         } else if ("CLEAR".equals(action)) {
-            collabService.clearWhiteboardElements(roomCode);
+            collabService.clearWhiteboardElements(roomCode, username);
         }
 
         Map<String, Object> response = new HashMap<>(payload);

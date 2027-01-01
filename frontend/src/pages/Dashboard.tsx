@@ -14,6 +14,8 @@ const Dashboard: React.FC = () => {
   const { resetCollab } = useCollabStore();
 
   const [rooms, setRooms] = useState<any[]>([]);
+  const [executions, setExecutions] = useState<any[]>([]);
+  const [historyTab, setHistoryTab] = useState<'rooms' | 'executions'>('rooms');
   const [loading, setLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
 
@@ -22,44 +24,52 @@ const Dashboard: React.FC = () => {
   const [showJoinModal, setShowJoinModal] = useState<boolean>(false);
   const [roomName, setRoomName] = useState<string>('');
   const [roomDescription, setRoomDescription] = useState<string>('');
+  const [isPrivateRoom, setIsPrivateRoom] = useState<boolean>(false);
+  const [roomPassword, setRoomPassword] = useState<string>('');
   const [roomCodeToJoin, setRoomCodeToJoin] = useState<string>('');
+  const [joinPassword, setJoinPassword] = useState<string>('');
+  const [modalError, setModalError] = useState<string>('');
 
-  // Analytics stats
-  const stats = {
-    streak: 3,
-    solved: 12,
-    sessions: 4,
-    time: "5.4h",
+  // Analytics stats (loaded from /api/v1/analytics/me)
+  const [stats, setStats] = useState({
+    streak: 0,
+    solved: 0,
+    sessions: 0,
+    time: "0.0h",
+  });
+
+  const [chartData, setChartData] = useState<{ name: string; count: number }[]>([]);
+  const [languageData, setLanguageData] = useState<{ name: string; value: number; color: string }[]>([]);
+
+  const formatHours = (seconds: number) => {
+    const hours = (seconds || 0) / 3600;
+    return `${hours.toFixed(1)}h`;
   };
-
-  const chartData = [
-    { name: 'Mon', count: 2 },
-    { name: 'Tue', count: 4 },
-    { name: 'Wed', count: 8 },
-    { name: 'Thu', count: 5 },
-    { name: 'Fri', count: 12 },
-    { name: 'Sat', count: 3 },
-    { name: 'Sun', count: 6 },
-  ];
-
-  const languageData = [
-    { name: 'Python', value: 45, color: '#ec4899' },
-    { name: 'JavaScript', value: 30, color: '#3b82f6' },
-    { name: 'Java', value: 15, color: '#a855f7' },
-    { name: 'C++', value: 10, color: '#10b981' },
-  ];
 
   const fetchDashboardData = async () => {
     setLoading(true);
     try {
-      const response = await api.get('/rooms/history');
-      setRooms(response.data);
-    } catch (err) {
-      // Graceful catch fallback to mock data
-      setRooms([
-        { roomCode: 'abc-defg-hij', name: 'Frontend React Live Collab', description: 'Interactive pairing workspace', role: 'OWNER', joinedAt: '2026-05-27T12:00:00', creator: 'srithesh' },
-        { roomCode: 'xyz-qwer-zxc', name: 'Technical System Design Interview', description: 'Mock interview board', role: 'COLLABORATOR', joinedAt: '2026-05-26T14:30:00', creator: 'interviewer_alex' }
+      const [roomsRes, analyticsRes, execsRes] = await Promise.all([
+        api.get('/rooms/history'),
+        api.get('/analytics/me'),
+        api.get('/analytics/me/executions'),
       ]);
+      setRooms(roomsRes.data);
+      setExecutions(execsRes.data ?? []);
+
+      const analytics = analyticsRes.data;
+      setStats({
+        streak: analytics.activeDaysStreak ?? 0,
+        solved: analytics.totalExecutions ?? 0,
+        sessions: analytics.totalSessionsJoined ?? 0,
+        time: formatHours(analytics.totalTimeSpentSeconds ?? 0),
+      });
+      setChartData(analytics.weeklyActivity ?? []);
+      setLanguageData(analytics.languageBreakdown ?? []);
+    } catch (err) {
+      // Surface empty state when backend is unreachable
+      setRooms([]);
+      setExecutions([]);
     } finally {
       setLoading(false);
     }
@@ -75,17 +85,21 @@ const Dashboard: React.FC = () => {
     if (!roomName) return;
 
     setActionLoading(true);
+    setModalError('');
     try {
-      const response = await api.post('/rooms', { name: roomName, description: roomDescription });
+      const response = await api.post('/rooms', {
+        name: roomName,
+        description: roomDescription,
+        isPrivate: isPrivateRoom,
+        password: isPrivateRoom ? roomPassword : '',
+      });
       const room = response.data;
+      setShowCreateModal(false);
       navigate(`/room/${room.roomCode}`);
-    } catch (err) {
-      // Fallback workspace creation
-      const mockCode = "dev-room-" + Math.floor(100 + Math.random() * 900);
-      navigate(`/room/${mockCode}`);
+    } catch (err: any) {
+      setModalError(err?.response?.data?.message || 'Failed to create room. Is the backend running?');
     } finally {
       setActionLoading(false);
-      setShowCreateModal(false);
     }
   };
 
@@ -94,15 +108,17 @@ const Dashboard: React.FC = () => {
     if (!roomCodeToJoin) return;
 
     setActionLoading(true);
+    setModalError('');
     try {
       const cleanCode = roomCodeToJoin.trim();
-      await api.get(`/rooms/${cleanCode}`);
+      const headers = joinPassword ? { 'X-Room-Password': joinPassword } : undefined;
+      await api.get(`/rooms/${cleanCode}`, { headers });
+      setShowJoinModal(false);
       navigate(`/room/${cleanCode}`);
-    } catch (err) {
-      navigate(`/room/${roomCodeToJoin.trim()}`);
+    } catch (err: any) {
+      setModalError(err?.response?.data?.message || 'Could not join room. Check the code and passcode.');
     } finally {
       setActionLoading(false);
-      setShowJoinModal(false);
     }
   };
 
@@ -260,14 +276,79 @@ const Dashboard: React.FC = () => {
           </div>
         </div>
 
-        {/* Recent rooms list */}
+        {/* Recent rooms & execution history panel */}
         <div className="glass-card p-8 flex flex-col">
-          <h3 className="font-mono text-sm font-bold tracking-tight text-white uppercase mb-6">Recent Collaboration Rooms</h3>
+          <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+            <h3 className="font-mono text-sm font-bold tracking-tight text-white uppercase">
+              {historyTab === 'rooms' ? 'Recent Collaboration Rooms' : 'Recent Code Executions'}
+            </h3>
+            <div className="flex bg-white/5 p-1 rounded-xl border border-white/5 text-xs font-mono">
+              <button
+                onClick={() => setHistoryTab('rooms')}
+                className={`px-3 py-1.5 rounded-lg transition-all font-bold ${
+                  historyTab === 'rooms' ? 'bg-brand-purple text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Rooms ({rooms.length})
+              </button>
+              <button
+                onClick={() => setHistoryTab('executions')}
+                className={`px-3 py-1.5 rounded-lg transition-all font-bold ${
+                  historyTab === 'executions' ? 'bg-brand-purple text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Executions ({executions.length})
+              </button>
+            </div>
+          </div>
           
           {loading ? (
             <div className="flex justify-center items-center py-10">
               <Loader2 className="w-8 h-8 text-brand-purple animate-spin" />
             </div>
+          ) : historyTab === 'executions' ? (
+            executions.length === 0 ? (
+              <div className="text-center py-10 text-zinc-500 font-sans text-sm">
+                No code executions recorded yet. Run code inside a room to see history here!
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-white/5 text-zinc-500 text-xs font-mono font-bold tracking-wider uppercase">
+                      <th className="pb-4">Language</th>
+                      <th className="pb-4">Status</th>
+                      <th className="pb-4">Duration</th>
+                      <th className="pb-4">Output Preview</th>
+                      <th className="pb-4 text-right">Ran At</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5 font-sans text-sm">
+                    {executions.map((exec, idx) => (
+                      <tr key={exec.id ?? idx} className="hover:bg-white/[0.01] transition-all duration-200">
+                        <td className="py-4 font-mono text-xs text-brand-blue uppercase font-bold">{exec.language}</td>
+                        <td className="py-4">
+                          <span className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-mono font-bold ${
+                            exec.status === 'SUCCESS'
+                              ? 'bg-emerald-500/20 text-emerald-400'
+                              : exec.status === 'TIMEOUT'
+                                ? 'bg-amber-500/20 text-amber-400'
+                                : 'bg-red-500/20 text-red-400'
+                          }`}>
+                            {exec.status}
+                          </span>
+                        </td>
+                        <td className="py-4 font-mono text-xs text-zinc-400">{exec.executionTimeMs} ms</td>
+                        <td className="py-4 font-mono text-xs text-zinc-400 max-w-xs truncate">{exec.output || '—'}</td>
+                        <td className="py-4 text-right text-xs text-zinc-500 font-mono">
+                          {exec.createdAt ? new Date(exec.createdAt).toLocaleString() : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
           ) : rooms.length === 0 ? (
             <div className="text-center py-10 text-zinc-500 font-sans text-sm">
               No rooms joined yet. Launch or join one above!
@@ -352,11 +433,39 @@ const Dashboard: React.FC = () => {
                   className="w-full bg-dark-900 border border-white/10 rounded-xl py-3 px-4 text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-brand-purple font-sans"
                 />
               </div>
+
+              <label className="flex items-center gap-2 text-xs font-mono text-zinc-300 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={isPrivateRoom}
+                  onChange={(e) => setIsPrivateRoom(e.target.checked)}
+                  className="accent-brand-purple"
+                />
+                Private room (require passcode)
+              </label>
+
+              {isPrivateRoom && (
+                <div className="space-y-1">
+                  <label className="text-xs font-mono font-bold text-zinc-400">Room Passcode</label>
+                  <input
+                    type="password"
+                    value={roomPassword}
+                    onChange={(e) => setRoomPassword(e.target.value)}
+                    placeholder="Enter passcode"
+                    className="w-full bg-dark-900 border border-white/10 rounded-xl py-3 px-4 text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-brand-purple font-sans"
+                    required
+                  />
+                </div>
+              )}
+
+              {modalError && (
+                <p className="text-xs text-red-400 font-sans">{modalError}</p>
+              )}
               
               <div className="flex gap-3 justify-end pt-4 font-sans">
                 <button 
                   type="button"
-                  onClick={() => setShowCreateModal(false)}
+                  onClick={() => { setShowCreateModal(false); setModalError(''); }}
                   className="px-5 py-2.5 rounded-xl border border-white/10 text-zinc-400 hover:text-white"
                 >
                   Cancel
@@ -393,11 +502,26 @@ const Dashboard: React.FC = () => {
                   required
                 />
               </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-mono font-bold text-zinc-400">Passcode (if private)</label>
+                <input
+                  type="password"
+                  value={joinPassword}
+                  onChange={(e) => setJoinPassword(e.target.value)}
+                  placeholder="Optional for public rooms"
+                  className="w-full bg-dark-900 border border-white/10 rounded-xl py-3 px-4 text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-brand-purple font-sans"
+                />
+              </div>
+
+              {modalError && (
+                <p className="text-xs text-red-400 font-sans">{modalError}</p>
+              )}
               
               <div className="flex gap-3 justify-end pt-4 font-sans">
                 <button 
                   type="button"
-                  onClick={() => setShowJoinModal(false)}
+                  onClick={() => { setShowJoinModal(false); setModalError(''); }}
                   className="px-5 py-2.5 rounded-xl border border-white/10 text-zinc-400 hover:text-white"
                 >
                   Cancel

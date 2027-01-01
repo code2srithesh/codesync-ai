@@ -2,8 +2,10 @@ package com.codesync.service;
 
 import com.codesync.dto.CodeExecutionRequest;
 import com.codesync.dto.CodeExecutionResponse;
+import com.codesync.model.ExecutionHistory;
 import com.codesync.model.User;
 import com.codesync.model.UserAnalytics;
+import com.codesync.repository.ExecutionHistoryRepository;
 import com.codesync.repository.UserAnalyticsRepository;
 import com.codesync.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
@@ -22,15 +24,22 @@ public class SandboxExecutorService {
 
     private final UserRepository userRepository;
     private final UserAnalyticsRepository analyticsRepository;
+    private final ExecutionHistoryRepository executionHistoryRepository;
 
     public CodeExecutionResponse executeCode(CodeExecutionRequest request, String username) {
         String language = request.getLanguage().toLowerCase();
         String code = request.getCode();
         String stdin = request.getStdin() != null ? request.getStdin() : "";
 
-        // Track stats for the user
-        trackExecutionAnalytics(username, language);
+        CodeExecutionResponse response = runCode(language, code, stdin);
 
+        // Track stats and execution history for the user
+        recordExecution(username, language, code, response);
+
+        return response;
+    }
+
+    private CodeExecutionResponse runCode(String language, String code, String stdin) {
         // Check if we should attempt local Docker execution
         boolean hasDocker = checkDockerAvailable();
         if (hasDocker) {
@@ -50,19 +59,46 @@ public class SandboxExecutorService {
         return simulateExecution(language, code, stdin);
     }
 
-    private void trackExecutionAnalytics(String username, String language) {
+    private void recordExecution(String username, String language, String code, CodeExecutionResponse response) {
         userRepository.findByUsername(username).ifPresent(user -> {
             analyticsRepository.findByUserId(user.getId()).ifPresent(analytics -> {
-                analytics.setTotalSessionsJoined(analytics.getTotalSessionsJoined() + 1);
-                analytics.setLastActiveAt(LocalDateTime.now());
+                LocalDateTime now = LocalDateTime.now();
+                java.time.LocalDate today = now.toLocalDate();
+                LocalDateTime lastActive = analytics.getLastActiveAt();
+                if (lastActive == null) {
+                    analytics.setActiveDaysStreak(Math.max(1, analytics.getActiveDaysStreak()));
+                } else {
+                    java.time.LocalDate lastDate = lastActive.toLocalDate();
+                    if (lastDate.equals(today.minusDays(1))) {
+                        analytics.setActiveDaysStreak(analytics.getActiveDaysStreak() + 1);
+                    } else if (lastDate.isBefore(today.minusDays(1))) {
+                        analytics.setActiveDaysStreak(1);
+                    } else if (analytics.getActiveDaysStreak() < 1) {
+                        analytics.setActiveDaysStreak(1);
+                    }
+                }
+                analytics.setLastActiveAt(now);
                 switch (language) {
                     case "java" -> analytics.setJavaExecutionsCount(analytics.getJavaExecutionsCount() + 1);
                     case "python" -> analytics.setPythonExecutionsCount(analytics.getPythonExecutionsCount() + 1);
                     case "cpp" -> analytics.setCppExecutionsCount(analytics.getCppExecutionsCount() + 1);
                     case "javascript" -> analytics.setJsExecutionsCount(analytics.getJsExecutionsCount() + 1);
                 }
+                if ("SUCCESS".equals(response.getStatus())) {
+                    analytics.setTotalProblemsSolved(analytics.getTotalProblemsSolved() + 1);
+                }
                 analyticsRepository.save(analytics);
             });
+
+            ExecutionHistory history = ExecutionHistory.builder()
+                    .user(user)
+                    .language(language)
+                    .code(code)
+                    .status(response.getStatus())
+                    .output(response.getOutput())
+                    .executionTimeMs(response.getExecutionTimeMs())
+                    .build();
+            executionHistoryRepository.save(history);
         });
     }
 

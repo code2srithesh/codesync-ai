@@ -31,6 +31,11 @@ const CodingRoom: React.FC = () => {
   const [stompClient, setStompClient] = useState<any>(null);
   const [connected, setConnected] = useState<boolean>(false);
   const [roomLoading, setRoomLoading] = useState<boolean>(true);
+  const [roomError, setRoomError] = useState<string>('');
+  const [needsPasscode, setNeedsPasscode] = useState<boolean>(false);
+  const [passcodeInput, setPasscodeInput] = useState<string>('');
+  const [passcodeError, setPasscodeError] = useState<string>('');
+  const [roomAuthorized, setRoomAuthorized] = useState<boolean>(false);
   
   // Console runner states
   const [runLoading, setRunLoading] = useState<boolean>(false);
@@ -179,11 +184,14 @@ const CodingRoom: React.FC = () => {
   }, [activeCursors]);
 
   // Initialize room data REST query
-  const loadRoom = async () => {
+  const loadRoom = async (password?: string) => {
     if (!roomCode) return;
     setRoomLoading(true);
+    setRoomError('');
+    setPasscodeError('');
     try {
-      const response = await api.get(`/rooms/${roomCode}`);
+      const headers = password ? { 'X-Room-Password': password } : undefined;
+      const response = await api.get(`/rooms/${roomCode}`, { headers });
       const r = response.data;
       setRoomDetails(r.roomCode, r.name, r.creatorName);
       setEditorState(r.activeContent, r.activeLanguage, r.documentVersion);
@@ -195,26 +203,39 @@ const CodingRoom: React.FC = () => {
       // Fetch active participants
       const partRes = await api.get(`/rooms/${roomCode}/participants`);
       setParticipants(partRes.data);
-    } catch (err) {
-      // Dev mock room initialization
-      setRoomDetails(roomCode, 'Pair Programming Lab', 'SeniorDev');
-      setEditorState(
-        '# Pair Programming Room\n\ndef solution(nums):\n    # Write your program code collaboratively here\n    print("CodeSync AI initialized.")\n    return nums\n',
-        'python',
-        1
-      );
-      setParticipants([
-        { username: user?.username || 'You', role: 'ROLE_OWNER', joinedAt: new Date().toISOString() },
-        { username: 'SeniorDev', role: 'ROLE_INTERVIEWER', joinedAt: new Date().toISOString() }
-      ]);
+
+      setNeedsPasscode(false);
+      setRoomAuthorized(true);
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 403) {
+        setNeedsPasscode(true);
+        if (password) {
+          setPasscodeError(err?.response?.data?.message || 'Invalid room passcode.');
+        }
+      } else {
+        setRoomError(err?.response?.data?.message || 'Could not load this room. Verify the room code and that the backend is running.');
+      }
+      setRoomAuthorized(false);
     } finally {
       setRoomLoading(false);
     }
   };
 
+  // Derive WebSocket endpoint from env config (supports nginx proxy & prod)
+  const getWebSocketUrl = () => {
+    const explicitWs = (import.meta as any).env.VITE_WS_URL;
+    if (explicitWs) return explicitWs;
+    const apiUrl = (import.meta as any).env.VITE_API_URL;
+    if (apiUrl && typeof apiUrl === 'string') {
+      return apiUrl.replace(/\/api\/v1\/?$/, '') + '/ws-collab';
+    }
+    return 'http://localhost:8080/ws-collab';
+  };
+
   // Initialize WS SockJS stomp client connection
   const initWebSocket = () => {
-    const socket = new SockJS('http://localhost:8080/ws-collab');
+    const socket = new SockJS(getWebSocketUrl());
     const token = localStorage.getItem('codesync_jwt');
 
     const client = new Client({
@@ -338,20 +359,30 @@ const CodingRoom: React.FC = () => {
   };
 
   useEffect(() => {
+    setRoomAuthorized(false);
+    setNeedsPasscode(false);
+    setRoomError('');
     loadRoom();
+  }, [roomCode]);
+
+  useEffect(() => {
+    if (!roomAuthorized || !roomCode) return;
     initWebSocket();
 
     return () => {
       // Disconnect connections on leave
       if (stompClientRef.current) {
-        stompClientRef.current.publish({
-          destination: `/app/room/${roomCode}/chat-send`,
-          body: JSON.stringify({
-            content: `${user?.username} left the workspace.`,
-            type: 'SYSTEM'
-          })
-        });
+        if (stompClientRef.current.connected) {
+          stompClientRef.current.publish({
+            destination: `/app/room/${roomCode}/chat-send`,
+            body: JSON.stringify({
+              content: `${user?.username} left the workspace.`,
+              type: 'SYSTEM'
+            })
+          });
+        }
         stompClientRef.current.deactivate();
+        stompClientRef.current = null;
       }
 
       // Close video stream components
@@ -362,7 +393,7 @@ const CodingRoom: React.FC = () => {
         peerConnectionRef.current.close();
       }
     };
-  }, [roomCode]);
+  }, [roomAuthorized, roomCode]);
 
   // Handle local camera captures and signals dispatching
   const handleToggleCamera = async () => {
@@ -528,11 +559,88 @@ const CodingRoom: React.FC = () => {
     }
   };
 
+  const handlePasscodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passcodeInput.trim()) return;
+    loadRoom(passcodeInput.trim());
+  };
+
   if (roomLoading) {
     return (
       <div className="flex-1 flex flex-col justify-center items-center">
         <Loader2 className="w-12 h-12 text-brand-purple animate-spin" />
         <span className="text-zinc-500 font-mono text-sm mt-4">Mounting CodeSync Live Workspace...</span>
+      </div>
+    );
+  }
+
+  if (needsPasscode) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6 bg-dark-900">
+        <div className="w-full max-w-md p-8 glass-card border border-white/10 space-y-5">
+          <div>
+            <h3 className="text-2xl font-mono font-black text-white">Private Room</h3>
+            <p className="text-xs text-zinc-400 font-sans mt-1">
+              Enter the passcode to join <span className="font-mono text-brand-purple">{roomCode}</span>
+            </p>
+          </div>
+          <form onSubmit={handlePasscodeSubmit} className="space-y-4">
+            <input
+              type="password"
+              value={passcodeInput}
+              onChange={(e) => setPasscodeInput(e.target.value)}
+              placeholder="Room passcode"
+              className="w-full bg-dark-900 border border-white/10 rounded-xl py-3 px-4 text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-brand-purple font-sans"
+              required
+              autoFocus
+            />
+            {passcodeError && (
+              <p className="text-xs text-red-400 font-sans">{passcodeError}</p>
+            )}
+            <div className="flex gap-3 justify-end">
+              <button
+                type="button"
+                onClick={() => navigate('/dashboard')}
+                className="px-5 py-2.5 rounded-xl border border-white/10 text-zinc-400 hover:text-white text-sm"
+              >
+                Back
+              </button>
+              <button
+                type="submit"
+                className="bg-gradient-to-r from-brand-purple to-brand-magenta text-white font-bold px-6 py-2.5 rounded-xl text-sm"
+              >
+                Unlock Room
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (roomError) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6 bg-dark-900">
+        <div className="w-full max-w-md p-8 glass-card border border-red-500/20 space-y-4 text-center">
+          <h3 className="text-xl font-mono font-black text-white">Unable to Open Room</h3>
+          <p className="text-sm text-zinc-400 font-sans">{roomError}</p>
+          <div className="flex gap-3 justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard')}
+              className="px-5 py-2.5 rounded-xl border border-white/10 text-zinc-300 hover:text-white text-sm"
+            >
+              Back to Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => loadRoom()}
+              className="bg-brand-purple hover:bg-brand-purple/90 text-white font-bold px-5 py-2.5 rounded-xl text-sm"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

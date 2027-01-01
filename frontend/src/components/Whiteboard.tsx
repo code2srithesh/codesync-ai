@@ -1,6 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { Square, Circle, Minus, Paintbrush, Eraser, Trash2 } from 'lucide-react';
 import { useCollabStore, WhiteboardElement } from '../store/useCollabStore';
+import { useAuthStore } from '../store/useAuthStore';
 import api from '../services/api';
 
 interface WhiteboardProps {
@@ -11,12 +12,14 @@ interface WhiteboardProps {
 const Whiteboard: React.FC<WhiteboardProps> = ({ roomCode, stompClient }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const { whiteboardElements, addWhiteboardElement, setWhiteboardElements } = useCollabStore();
+  const { user } = useAuthStore();
 
   const [tool, setTool] = useState<'free' | 'rect' | 'circle' | 'line' | 'eraser'>('free');
   const [color, setColor] = useState<string>('#a855f7'); // purple-500 default
   const [lineWidth, setLineWidth] = useState<number>(3);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [currentElement, setCurrentElement] = useState<WhiteboardElement | null>(null);
+  const [loadError, setLoadError] = useState<string>('');
 
   // Initialize canvas configurations and fetch drawings
   useEffect(() => {
@@ -36,10 +39,11 @@ const Whiteboard: React.FC<WhiteboardProps> = ({ roomCode, stompClient }) => {
 
     const loadHistoricalShapes = async () => {
       try {
+        setLoadError('');
         const res = await api.get(`/rooms/${roomCode}/whiteboard`);
         setWhiteboardElements(res.data);
       } catch (err) {
-        // Fallback for mock environments
+        setLoadError('Could not load saved whiteboard shapes from server.');
       }
     };
 
@@ -59,7 +63,7 @@ const Whiteboard: React.FC<WhiteboardProps> = ({ roomCode, stompClient }) => {
       const payload = JSON.parse(message.body);
       
       // Prevent echoing back self actions
-      if (payload.sender === stompClient.ws?.url) return; 
+      if (user?.username && payload.sender === user.username) return;
 
       if (payload.action === 'DRAW') {
         const elem: WhiteboardElement = payload.element;
@@ -297,6 +301,11 @@ const Whiteboard: React.FC<WhiteboardProps> = ({ roomCode, stompClient }) => {
 
       {/* Dynamic Canvas Workspace */}
       <div className="flex-1 relative bg-dark-900 overflow-hidden">
+        {loadError && (
+          <div className="absolute top-3 left-3 right-3 z-20 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 font-mono">
+            {loadError}
+          </div>
+        )}
         <canvas
           ref={canvasRef}
           onMouseDown={handleMouseDown}

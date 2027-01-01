@@ -2,8 +2,10 @@ package com.codesync.service;
 
 import com.codesync.dto.CodeExecutionRequest;
 import com.codesync.dto.CodeExecutionResponse;
+import com.codesync.model.ExecutionHistory;
 import com.codesync.model.User;
 import com.codesync.model.UserAnalytics;
+import com.codesync.repository.ExecutionHistoryRepository;
 import com.codesync.repository.UserAnalyticsRepository;
 import com.codesync.repository.UserRepository;
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,9 @@ public class SandboxExecutorServiceTest {
 
     @Mock
     private UserAnalyticsRepository analyticsRepository;
+
+    @Mock
+    private ExecutionHistoryRepository executionHistoryRepository;
 
     @InjectMocks
     private SandboxExecutorService sandboxExecutorService;
@@ -63,7 +68,9 @@ public class SandboxExecutorServiceTest {
         verify(userRepository, times(1)).findByUsername(username);
         verify(analyticsRepository, times(1)).findByUserId(userId);
         verify(analyticsRepository, times(1)).save(any(UserAnalytics.class));
-        assertEquals(6, analytics.getTotalSessionsJoined());
+        verify(executionHistoryRepository, times(1)).save(any(ExecutionHistory.class));
+        assertEquals(5, analytics.getTotalSessionsJoined());
+        assertEquals(1, analytics.getTotalProblemsSolved());
         assertEquals(11, analytics.getPythonExecutionsCount());
     }
 

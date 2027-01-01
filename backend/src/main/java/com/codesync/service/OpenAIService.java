@@ -32,6 +32,9 @@ public class OpenAIService {
     @Value("${openai.api.url:https://api.openai.com/v1/chat/completions}")
     private String apiUrl;
 
+    @Value("${openai.model:gpt-4o-mini}")
+    private String model;
+
     public AIQueryResponse getAISuggestions(String roomIdStr, AIQueryRequest request, String username) {
         String code = request.getCode();
         String language = request.getLanguage();
@@ -42,13 +45,13 @@ public class OpenAIService {
 
         if (apiKey == null || apiKey.equals("mock-key") || apiKey.isBlank()) {
             // Retrieve robust, rich simulated responses matching query type out-of-the-box!
-            responseText = simulateAIResponse(type, code, language);
+            responseText = simulateAIResponse(type, code, language, request.getAdditionalPrompt());
         } else {
             try {
                 responseText = callOpenAI(prompt);
             } catch (Exception e) {
                 responseText = "### ⚠️ OpenAI Connection Error\nFailed to establish connection to OpenAI endpoints. Falling back to local Copilot suggestions:\n\n" 
-                        + simulateAIResponse(type, code, language);
+                        + simulateAIResponse(type, code, language, request.getAdditionalPrompt());
             }
         }
 
@@ -93,6 +96,7 @@ public class OpenAIService {
             case "COMPLEXITY" -> sb.append("Evaluate the asymptotic Big-O Time and Space Complexity of the code. Break it down line-by-line and show optimizing mathematical derivations.");
             case "HINT" -> sb.append("Provide three progressive, subtle non-spoiler hints to help the developer complete or fix their algorithm without writing the absolute solution code.");
             case "OPTIMIZATION" -> sb.append("Suggest concrete algorithm optimizations. Compare the current approach with a highly-efficient alternative (e.g. hash maps, sliding windows). Show code comparisons.");
+            case "CHAT" -> sb.append("Answer the developer's specific question directly, referencing the code snippet above, and provide clear Markdown explanations and examples where useful.");
             default -> sb.append("Review this program code.");
         }
 
@@ -111,7 +115,7 @@ public class OpenAIService {
         headers.set("Authorization", "Bearer " + apiKey);
 
         Map<String, Object> body = new HashMap<>();
-        body.put("model", "gpt-3.5-turbo");
+        body.put("model", model);
         
         List<Map<String, String>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", "You are an elite coding platform AI assistant. Respond in gorgeous, fully structured Markdown."));
@@ -135,7 +139,7 @@ public class OpenAIService {
         throw new RuntimeException("Empty response received from OpenAI API");
     }
 
-    private String simulateAIResponse(String type, String code, String language) {
+    private String simulateAIResponse(String type, String code, String language, String additionalPrompt) {
         return switch (type) {
             case "CODE_REVIEW" -> """
                 ### 🔍 CodeSync Copilot — Code Review
@@ -216,6 +220,23 @@ public class OpenAIService {
                 ```
                 """.replace("${lang}", language);
 
+            case "CHAT" -> {
+                String question = (additionalPrompt != null && !additionalPrompt.isBlank())
+                        ? additionalPrompt.trim()
+                        : "How can I improve this implementation?";
+                int lineCount = (code != null && !code.isEmpty()) ? code.split("\\R").length : 0;
+                yield """
+                    ### 💬 CodeSync Copilot — Answer (Demo Mode)
+                    
+                    **Your question:** %s
+                    
+                    I inspected your `%s` snippet (%d lines). Configure a real `OPENAI_API_KEY` to get live tailored answers. In the meantime, here's a quick checklist:
+                    * **Edge cases**: Check null/empty inputs and boundary conditions first.
+                    * **Complexity**: Look for nested loops or repeated lookups that a Hash Map / Set could simplify to `O(1)`.
+                    * **Quick actions**: Try **Code Review**, **Big-O Math**, **Optimize Code**, or **Suggest Hint** above for deeper feedback templates.
+                    """.formatted(question, language, lineCount);
+            }
+
             default -> "### 🤖 Copilot Response\nCode analysis completed successfully.";
         };
     }
@@ -239,6 +260,22 @@ public class OpenAIService {
                         + simulateEvaluationScorecard(language);
             }
         }
+    }
+
+    public Integer extractScore(String scorecard) {
+        if (scorecard == null || scorecard.isBlank()) {
+            return null;
+        }
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(
+                "(?i)(?:overall\\s+(?:score|rating))[^0-9]{0,20}(\\d+(?:\\.\\d+)?)\\s*/\\s*10"
+        );
+        java.util.regex.Matcher matcher = pattern.matcher(scorecard);
+        if (matcher.find()) {
+            double parsed = Double.parseDouble(matcher.group(1));
+            int rounded = (int) Math.round(parsed);
+            return Math.max(1, Math.min(10, rounded));
+        }
+        return null;
     }
 
     private String simulateEvaluationScorecard(String language) {

@@ -5,6 +5,7 @@ import com.codesync.dto.RoomResponse;
 import com.codesync.model.*;
 import com.codesync.repository.*;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -23,6 +24,8 @@ public class CollabService {
     private final MessageRepository messageRepository;
     private final SessionPlaybackRepository playbackRepository;
     private final WhiteboardElementRepository whiteboardElementRepository;
+    private final UserAnalyticsRepository analyticsRepository;
+    private final PasswordEncoder passwordEncoder;
     private final SimpMessagingTemplate messagingTemplate;
 
     @Transactional
@@ -33,12 +36,17 @@ public class CollabService {
         // Generate a clean LeetCode-like room code (e.g. abc-defg-hij)
         String roomCode = generateRoomCode();
 
+        String hashedPassword = null;
+        if (request.isPrivate() && request.getPassword() != null && !request.getPassword().isBlank()) {
+            hashedPassword = passwordEncoder.encode(request.getPassword());
+        }
+
         Room room = Room.builder()
                 .roomCode(roomCode)
                 .name(request.getName())
                 .description(request.getDescription())
                 .isPrivate(request.isPrivate())
-                .passwordHash(request.getPassword() != null && !request.getPassword().isBlank() ? request.getPassword() : null)
+                .passwordHash(hashedPassword)
                 .status("ACTIVE")
                 .creator(creator)
                 .expiresAt(LocalDateTime.now().plusHours(12)) // Auto expires in 12 hours
@@ -55,6 +63,13 @@ public class CollabService {
                 .role("OWNER")
                 .build();
         participantRepository.save(participant);
+
+        // Increment creator's joined session count and update streak
+        analyticsRepository.findByUserId(creator.getId()).ifPresent(analytics -> {
+            analytics.setTotalSessionsJoined(analytics.getTotalSessionsJoined() + 1);
+            updateStreak(analytics);
+            analyticsRepository.save(analytics);
+        });
 
         // Seed initial Document with Python boilerplate
         Document document = Document.builder()
@@ -82,6 +97,11 @@ public class CollabService {
 
     @Transactional
     public RoomResponse joinRoom(String roomCode, String username) {
+        return joinRoom(roomCode, username, null);
+    }
+
+    @Transactional
+    public RoomResponse joinRoom(String roomCode, String username, String password) {
         Room room = roomRepository.findByRoomCode(roomCode)
                 .orElseThrow(() -> new RuntimeException("Room with code " + roomCode + " not found"));
 
@@ -91,6 +111,13 @@ public class CollabService {
         // Check if already participant
         Optional<RoomParticipant> existingParticipant = participantRepository.findByRoomIdAndUserId(room.getId(), user.getId());
         if (existingParticipant.isEmpty()) {
+            // Enforce passcode check for new joiners entering private rooms
+            if (room.isPrivate() && room.getPasswordHash() != null && !room.getPasswordHash().isBlank()) {
+                if (password == null || password.isBlank() || !passwordEncoder.matches(password, room.getPasswordHash())) {
+                    throw new SecurityException("Invalid passcode for private room");
+                }
+            }
+
             RoomParticipant participant = RoomParticipant.builder()
                     .room(room)
                     .user(user)
@@ -99,6 +126,13 @@ public class CollabService {
                     .role("COLLABORATOR")
                     .build();
             participantRepository.save(participant);
+
+            // Increment user's joined session count and update streak
+            analyticsRepository.findByUserId(user.getId()).ifPresent(analytics -> {
+                analytics.setTotalSessionsJoined(analytics.getTotalSessionsJoined() + 1);
+                updateStreak(analytics);
+                analyticsRepository.save(analytics);
+            });
         } else {
             RoomParticipant rp = existingParticipant.get();
             if ("LEFT".equals(rp.getStatus())) {
@@ -137,8 +171,10 @@ public class CollabService {
         participantRepository.findByRoomIdAndUserId(room.getId(), user.getId())
                 .ifPresent(p -> {
                     p.setStatus("LEFT");
-                    p.setLeftAt(LocalDateTime.now());
+                    LocalDateTime leftAt = LocalDateTime.now();
+                    p.setLeftAt(leftAt);
                     participantRepository.save(p);
+                    addSessionTime(user, p.getJoinedAt(), leftAt);
                 });
     }
 
@@ -220,6 +256,11 @@ public class CollabService {
 
     @Transactional
     public WhiteboardElement saveWhiteboardElement(String roomCode, String elementId, String type, String pointsJson, String color, int strokeWidth) {
+        return saveWhiteboardElement(roomCode, elementId, type, pointsJson, color, strokeWidth, null);
+    }
+
+    @Transactional
+    public WhiteboardElement saveWhiteboardElement(String roomCode, String elementId, String type, String pointsJson, String color, int strokeWidth, String username) {
         Room room = roomRepository.findByRoomCode(roomCode)
                 .orElseThrow(() -> new RuntimeException("Room not found"));
         
@@ -232,7 +273,29 @@ public class CollabService {
                 .strokeWidth(strokeWidth)
                 .build();
                 
-        return whiteboardElementRepository.save(element);
+        WhiteboardElement saved = whiteboardElementRepository.save(element);
+
+        if (username != null && room.getCreatedAt() != null) {
+            userRepository.findByUsername(username).ifPresent(user -> {
+                long offset = java.time.Duration.between(room.getCreatedAt(), LocalDateTime.now()).toMillis();
+                String payload = "{\"id\":\"" + escapeJson(elementId)
+                        + "\",\"type\":\"" + escapeJson(type)
+                        + "\",\"color\":\"" + escapeJson(color)
+                        + "\",\"strokeWidth\":" + strokeWidth
+                        + ",\"points\":" + (pointsJson == null || pointsJson.isBlank() ? "[]" : pointsJson) + "}";
+                SessionPlayback playback = SessionPlayback.builder()
+                        .room(room)
+                        .user(user)
+                        .eventType("DRAW")
+                        .payload(payload)
+                        .timestampOffsetMs(offset)
+                        .recordedAt(LocalDateTime.now())
+                        .build();
+                playbackRepository.save(playback);
+            });
+        }
+
+        return saved;
     }
 
     public List<WhiteboardElement> getWhiteboardElements(String roomCode) {
@@ -243,18 +306,42 @@ public class CollabService {
 
     @Transactional
     public void clearWhiteboardElements(String roomCode) {
+        clearWhiteboardElements(roomCode, null);
+    }
+
+    @Transactional
+    public void clearWhiteboardElements(String roomCode, String username) {
         Room room = roomRepository.findByRoomCode(roomCode)
                 .orElseThrow(() -> new RuntimeException("Room not found"));
         whiteboardElementRepository.deleteByRoomId(room.getId());
+
+        if (username != null && room.getCreatedAt() != null) {
+            userRepository.findByUsername(username).ifPresent(user -> {
+                long offset = java.time.Duration.between(room.getCreatedAt(), LocalDateTime.now()).toMillis();
+                SessionPlayback playback = SessionPlayback.builder()
+                        .room(room)
+                        .user(user)
+                        .eventType("CLEAR")
+                        .payload("{\"action\":\"CLEAR\"}")
+                        .timestampOffsetMs(offset)
+                        .recordedAt(LocalDateTime.now())
+                        .build();
+                playbackRepository.save(playback);
+            });
+        }
     }
 
     @Transactional
     public void handleUserDisconnect(String username) {
         List<RoomParticipant> activeParticipants = participantRepository.findActiveByUsername(username);
+        LocalDateTime now = LocalDateTime.now();
         for (RoomParticipant rp : activeParticipants) {
             rp.setStatus("LEFT");
-            rp.setLeftAt(LocalDateTime.now());
+            rp.setLeftAt(now);
             participantRepository.save(rp);
+            if (rp.getUser() != null) {
+                addSessionTime(rp.getUser(), rp.getJoinedAt(), now);
+            }
 
             // Broadcast standard SYSTEM WebSocket chat event to connected peers in this room
             String roomCode = rp.getRoom().getRoomCode();
@@ -264,10 +351,42 @@ public class CollabService {
             broadcast.put("senderRole", "SYSTEM");
             broadcast.put("content", username + " left the workspace.");
             broadcast.put("type", "SYSTEM");
-            broadcast.put("createdAt", LocalDateTime.now().toString());
+            broadcast.put("createdAt", now.toString());
 
             messagingTemplate.convertAndSend("/topic/room/" + roomCode + "/chat", broadcast);
         }
+    }
+
+    private void updateStreak(UserAnalytics analytics) {
+        LocalDateTime now = LocalDateTime.now();
+        java.time.LocalDate today = now.toLocalDate();
+        LocalDateTime lastActive = analytics.getLastActiveAt();
+        if (lastActive == null) {
+            analytics.setActiveDaysStreak(Math.max(1, analytics.getActiveDaysStreak()));
+        } else {
+            java.time.LocalDate lastDate = lastActive.toLocalDate();
+            if (lastDate.equals(today.minusDays(1))) {
+                analytics.setActiveDaysStreak(analytics.getActiveDaysStreak() + 1);
+            } else if (lastDate.isBefore(today.minusDays(1))) {
+                analytics.setActiveDaysStreak(1);
+            } else if (analytics.getActiveDaysStreak() < 1) {
+                analytics.setActiveDaysStreak(1);
+            }
+        }
+        analytics.setLastActiveAt(now);
+    }
+
+    private void addSessionTime(User user, LocalDateTime joinedAt, LocalDateTime leftAt) {
+        if (joinedAt == null || leftAt == null) return;
+        long seconds = java.time.Duration.between(joinedAt, leftAt).getSeconds();
+        if (seconds <= 0) return;
+        // Cap single session duration at 12 hours to guard against stale tabs
+        long capped = Math.min(seconds, 12 * 3600L);
+        analyticsRepository.findByUserId(user.getId()).ifPresent(analytics -> {
+            analytics.setTotalTimeSpentSeconds(analytics.getTotalTimeSpentSeconds() + capped);
+            updateStreak(analytics);
+            analyticsRepository.save(analytics);
+        });
     }
 
     private String generateRoomCode() {

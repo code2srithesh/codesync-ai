@@ -37,13 +37,20 @@ public class RoomController {
     }
 
     @GetMapping("/{roomCode}")
-    public ResponseEntity<RoomResponse> joinRoom(
+    public ResponseEntity<?> joinRoom(
             @PathVariable String roomCode,
+            @RequestParam(required = false) String password,
+            @RequestHeader(value = "X-Room-Password", required = false) String headerPassword,
             Authentication authentication
     ) {
         String username = authentication.getName();
-        RoomResponse response = collabService.joinRoom(roomCode, username);
-        return ResponseEntity.ok(response);
+        String effectivePassword = (headerPassword != null && !headerPassword.isBlank()) ? headerPassword : password;
+        try {
+            RoomResponse response = collabService.joinRoom(roomCode, username, effectivePassword);
+            return ResponseEntity.ok(response);
+        } catch (SecurityException ex) {
+            return ResponseEntity.status(403).body(Map.of("message", ex.getMessage()));
+        }
     }
 
     @GetMapping("/history")
